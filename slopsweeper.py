@@ -47,13 +47,23 @@ def fmt_size(n):
 
 
 def folder_size(path):
+    """Fast iterative size walk (scandir, no symlink following, bails on errors)."""
     total = 0
-    for root, _dirs, files in os.walk(path):
-        for f in files:
-            try:
-                total += os.path.getsize(os.path.join(root, f))
-            except OSError:
-                pass
+    stack = [path]
+    while stack:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as it:
+                for entry in it:
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(entry.path)
+                        elif entry.is_file(follow_symlinks=False):
+                            total += entry.stat(follow_symlinks=False).st_size
+                    except OSError:
+                        pass
+        except OSError:
+            pass
     return total
 
 
@@ -264,36 +274,68 @@ def _matches(candidate, tokens):
 
 
 def scan_leftovers(app):
+    """Wide but shallow sweep: many roots, top level only (plus Start Menu
+    shortcuts one level deep), sizes computed only for actual matches.
+    That keeps it fast — no full-disk recursion, ever."""
     tokens = build_tokens(app)
     items = []  # dicts: display, path, is_reg, admin, size
     if not tokens:
         return items
     seen = set()
 
-    def scan_root(root, admin):
+    def add_match(full, admin, display=None):
+        key = full.lower()
+        if key in seen:
+            return
+        seen.add(key)
+        if admin:
+            size = 0
+        elif os.path.isdir(full):
+            size = folder_size(full)
+        else:
+            try:
+                size = os.path.getsize(full)
+            except OSError:
+                size = 0
+        items.append({"display": display or full, "path": full, "is_reg": False,
+                      "admin": admin, "size": size})
+
+    def scan_root(root, admin, depth=0):
         if not root or not os.path.isdir(root):
             return
         try:
-            entries = os.listdir(root)
+            entries = list(os.scandir(root))
         except OSError:
             return
         for entry in entries:
-            full = os.path.join(root, entry)
-            if not _matches(entry, tokens) or full.lower() in seen:
-                continue
-            seen.add(full.lower())
-            size = 0 if admin else (folder_size(full) if os.path.isdir(full) else
-                                    (os.path.getsize(full) if os.path.isfile(full) else 0))
-            items.append({"display": full, "path": full, "is_reg": False,
-                          "admin": admin, "size": size})
+            name = entry.name
+            stem = os.path.splitext(name)[0]
+            if _matches(name, tokens) or _matches(stem, tokens):
+                add_match(entry.path, admin)
+            elif depth > 0 and entry.is_dir(follow_symlinks=False):
+                scan_root(entry.path, admin, depth - 1)
 
     roaming = os.environ.get("APPDATA", "")
     local = os.environ.get("LOCALAPPDATA", "")
     programdata = os.environ.get("ProgramData", "")
-    scan_root(roaming, False)
-    scan_root(local, False)
-    scan_root(os.path.join(local, "Programs"), False)
-    scan_root(programdata, True)
+    home = os.environ.get("USERPROFILE", "")
+    temp = os.environ.get("TEMP", "")
+    program_files = os.environ.get("ProgramFiles", "")
+    program_files_x86 = os.environ.get("ProgramFiles(x86)", "")
+
+    # User-scope roots — deletable with no admin. Includes hidden dot-folders in
+    # the home folder (where AI tools stash .cursor, .pinokio, .trae, ...),
+    # Store package data, Temp, Documents and Downloads.
+    for root in (roaming, local, os.path.join(local, "Programs"),
+                 os.path.join(local, "Packages"), home, temp,
+                 os.path.join(home, "Documents"), os.path.join(home, "Downloads")):
+        scan_root(root, False)
+    # Start Menu shortcuts, one folder deep.
+    scan_root(os.path.join(roaming, "Microsoft", "Windows", "Start Menu", "Programs"), False, depth=1)
+    # Machine-scope roots — listed for honesty, flagged admin, never deleted by us.
+    for root in (programdata, program_files, program_files_x86):
+        scan_root(root, True)
+    scan_root(os.path.join(programdata, "Microsoft", "Windows", "Start Menu", "Programs"), True, depth=1)
 
     loc = (app.location or "").rstrip("\\")
     if loc and os.path.isdir(loc) and loc.lower() not in seen:
@@ -401,6 +443,17 @@ class SlopSweeperApp(ctk.CTk):
         super().__init__()
         self.title(APP_TITLE)
         self.geometry("1120x720")
+        # Window/taskbar icon (icon.png sits next to the script, or inside the
+        # PyInstaller bundle when frozen).
+        try:
+            import sys
+            base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+            icon_path = os.path.join(base, "icon.png")
+            if os.path.exists(icon_path):
+                self._icon_img = tk.PhotoImage(file=icon_path)
+                self.iconphoto(True, self._icon_img)
+        except Exception:
+            pass
         self.configure(fg_color=BG)
         self.apps = []
         self.filtered = []
